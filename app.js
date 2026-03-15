@@ -1,0 +1,2490 @@
+// ═══════════════════════════════════════════════════════════
+//  SWAMI AYYAPPA TEMPLE - OFFERING APP
+//  Main Application Logic
+// ═══════════════════════════════════════════════════════════
+
+// ── State ──
+// ── State ──
+const state = {
+  language: 'en',
+  service: null,
+  cart: [],
+  invoiceNo: null,
+  nextId: 1,
+  config: {
+    upiId: "temple@upi",
+    merchantName: "Swami Ayyappa Temple",
+    services: [], // Default empty, populated from Mongo
+    voiceEngine: 'web',
+    sarvamKey: '',
+    googleKey: '',
+    openaiKey: '',
+    reverieKey: '',
+    reverieAppId: ''
+  },
+  recentOrders: []
+};
+
+// ── Constants ──
+const PRICE_PER_ITEM = 10;
+const UPI_ID = "temple@upi"; // Replace with actual UPI ID
+const MERCHANT_NAME = "Swami Ayyappa Temple";
+
+// ── DOM Ready ──
+document.addEventListener('DOMContentLoaded', () => {
+  initApp();
+});
+
+function initApp() {
+  state.language = 'en'; // Default English
+  loadConfigAndServices().then(() => {
+    renderNavbar();
+    renderServiceScreen();
+  });
+  loadSettings();
+  setupVoiceOverlay();
+}
+
+function renderNavbar() {
+  const langContainer = document.getElementById('top-lang-selector');
+  const actionContainer = document.getElementById('menu-actions');
+  const titleEl = document.getElementById('menu-title');
+  if(!langContainer || !actionContainer) return;
+
+  // 1. Render Language Selector
+  const langs = [
+    { code: 'en', name: 'English' },
+    { code: 'ta', name: 'தமிழ்' },
+    { code: 'te', name: 'తెలుగు' },
+    { code: 'kn', name: 'ಕನ್ನಡ' },
+    { code: 'ml', name: 'മലയാളം' }
+  ];
+  langContainer.innerHTML = langs.map(l => `
+    <div class="lang-badge ${state.language === l.code ? 'active' : ''}" 
+         onclick="setLanguage('${l.code}')">
+      ${l.name}
+    </div>
+  `).join('');
+
+  // 2. Render Contextual Actions
+  const activeScreen = document.querySelector('.screen.active');
+  const screenId = activeScreen ? activeScreen.id : 'screen-service';
+  
+  let actionsHtml = '';
+  
+  if (screenId === 'screen-service') {
+    actionsHtml = `
+      <button class="btn-menu" onclick="renderOrdersScreen()">
+        📋 <span>${t('orderHistory')}</span>
+      </button>
+    `;
+  } else if (screenId === 'screen-entry') {
+    actionsHtml = `
+      <button class="btn-menu" onclick="renderServiceScreen()">
+        ◀ <span>${t('changeService')}</span>
+      </button>
+    `;
+  } else if (screenId === 'screen-orders') {
+    actionsHtml = `
+      <button class="btn-menu" onclick="renderServiceScreen()">
+        🏠 <span>${t('backToHome')}</span>
+      </button>
+    `;
+  }
+
+  // Always add Settings button
+  actionsHtml += `
+    <button class="btn-menu settings-btn" onclick="toggleSettings()" title="Settings">
+      ⚙️
+    </button>
+  `;
+  
+  actionContainer.innerHTML = actionsHtml;
+  
+  // 3. Update Title if needed
+  if (titleEl) {
+     if (screenId === 'screen-orders') titleEl.textContent = t('orderHistory');
+     else titleEl.textContent = state.config.merchantName || "Swami Ayyappa Temple";
+  }
+}
+
+function setLanguage(lang) {
+  state.language = lang;
+  renderNavbar();
+  
+  // Re-render current screen
+  const activeScreen = document.querySelector('.screen.active');
+  if (activeScreen) {
+    if (activeScreen.id === 'screen-service') renderServiceScreen();
+    else if (activeScreen.id === 'screen-entry') renderEntryScreen();
+    else if (activeScreen.id === 'screen-orders') renderOrdersScreen();
+    else if (activeScreen.id === 'screen-invoice') { /* invoice usually static once generated */ }
+  }
+  
+  renderSettingsOfferings();
+  showToast('Language changed to ' + TRANSLATIONS[lang].langName);
+  
+  // Voice confirmation of language change
+  const msg = lang === 'en' ? 'Language changed to English' : t('confirmAdd'); // Fallback or specific message
+  speak(TRANSLATIONS[lang].welcome); // Welcoming in the new language is more divine
+}
+
+// ── Utility Functions ──
+// Translate with current state language
+function t(key) {
+  const lang = state.language || 'en';
+  if (!TRANSLATIONS[lang]) return key;
+  return TRANSLATIONS[lang][key] || key;
+}
+
+// Translate specifically to English (used for Invoice & Cart Display as requested)
+function enT(key) {
+  if (!TRANSLATIONS['en']) return key;
+  return TRANSLATIONS['en'][key] || key;
+}
+
+/**
+ * Returns the English name for a star, regardless of input language.
+ */
+function getEnglishStarName(starName) {
+  if (!starName) return "";
+  // Search through all languages
+  for (const lang in NAKSHATRAS) {
+    const list = NAKSHATRAS[lang];
+    const idx = list.indexOf(starName);
+    if (idx >= 0) return NAKSHATRAS.en[idx];
+  }
+  return starName;
+}
+
+function getNakshatras() {
+  return NAKSHATRAS[state.language] || NAKSHATRAS.en;
+}
+
+/**
+ * Searches for a star name across ALL languages defined in NAKSHATRAS.
+ * Returns the index (0-26) if found, else -1.
+ */
+function findNakshatraIndexUniversal(transcript) {
+  if (!transcript) return -1;
+  
+  // Try matching against each language's nakshatra list
+  for (const lang in NAKSHATRAS) {
+    const list = NAKSHATRAS[lang];
+    const matchIdx = findBestMatch(transcript, list);
+    if (matchIdx >= 0) {
+      console.log(`🎯 Universal Match: "${transcript}" -> ${list[matchIdx]} (${lang}) at index ${matchIdx}`);
+      return matchIdx;
+    }
+  }
+  return -1;
+}
+
+function getServiceIcon(service) {
+  const icons = {
+    archana: '🪷',
+    gheeVizhaku: '🪔',
+    coconutVizhaku: '🥥'
+  };
+  return icons[service] || '🕉️';
+}
+
+function getServiceName(service) {
+  return t(service);
+}
+
+function generateInvoiceNo() {
+  const now = new Date();
+  const dateStr = now.getFullYear().toString().slice(2) +
+    String(now.getMonth() + 1).padStart(2, '0') +
+    String(now.getDate()).padStart(2, '0');
+  const random = Math.floor(Math.random() * 9000) + 1000;
+  return `AYP-${dateStr}-${random}`;
+}
+
+function formatDate() {
+  const now = new Date();
+  const options = { year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' };
+  return now.toLocaleDateString('en-IN', options);
+}
+
+// ── Screen Navigation ──
+function showScreen(screenId) {
+  document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
+  const screen = document.getElementById(screenId);
+  if (screen) {
+    screen.classList.add('active');
+    screen.scrollTop = 0;
+    window.scrollTo(0, 0);
+  }
+  renderNavbar();
+}
+
+// ── Toast Notifications ──
+function showToast(message, type = 'success') {
+  const existing = document.querySelector('.toast');
+  if (existing) existing.remove();
+
+  const toast = document.createElement('div');
+  toast.className = `toast ${type}`;
+  toast.innerHTML = `<span>${type === 'success' ? '✅' : '❌'}</span> ${message}`;
+  document.body.appendChild(toast);
+
+  requestAnimationFrame(() => {
+    toast.classList.add('show');
+  });
+
+  setTimeout(() => {
+    toast.classList.remove('show');
+    setTimeout(() => toast.remove(), 400);
+  }, 3000);
+}
+
+// ═══════════════════════════════════════════════════════════
+//  SCREEN 1: SERVICE SELECTION (LANDING PAGE)
+// ═══════════════════════════════════════════════════════════
+function renderServiceScreen() {
+  const screen = document.getElementById('screen-service');
+  
+  // Use services from config if available, else fallback
+  const services = state.config.services.length > 0 ? state.config.services : [
+    { id: 'archana', name: t('archana'), price: 10, icon: '🪷', details: t('archanaDesc') },
+    { id: 'gheeVizhaku', name: t('gheeVizhaku'), price: 50, icon: '🪔', details: t('gheeVizhakuDesc') },
+    { id: 'coconutVizhaku', name: t('coconutVizhaku'), price: 30, icon: '🥥', details: t('coconutVizhakuDesc') }
+  ];
+
+  const serviceCards = services.map(s => `
+    <div class="service-card" onclick="selectService(${JSON.stringify(s).replace(/"/g, '&quot;')})">
+      <div class="service-icon">${s.icon}</div>
+      <div class="service-name">${t(s.id) || s.name}</div>
+      <div class="service-desc">${t(s.id + 'Desc') || s.details}</div>
+      <div class="service-price">₹${s.price}</div>
+    </div>
+  `).join('');
+
+  screen.innerHTML = `
+    <div class="screen-main">
+      <div class="temple-header" style="margin-bottom:8px;">
+        <div class="temple-icon" style="font-size:32px; margin-bottom:4px;">🕉️</div>
+        <h1 style="font-size:1.2rem; margin:0;">${t('welcome')}</h1>
+        <p style="font-size:0.8rem; margin:0; opacity:0.8;">${t('subtitle')}</p>
+      </div>
+      <div class="section-title">${t('selectService')}</div>
+      <div class="service-grid" style="margin-top:0;">
+        ${serviceCards}
+      </div>
+    </div>
+  `;
+  showScreen('screen-service');
+}
+
+function selectService(serviceObj) {
+  state.service = serviceObj;
+  renderEntryScreen();
+}
+
+// ═══════════════════════════════════════════════════════════
+//  SCREEN 2: DEVOTEE DETAILS & PAYMENT (SINGLE PAGE)
+// ═══════════════════════════════════════════════════════════
+function renderEntryScreen() {
+  const nakshatras = getNakshatras();
+  const nakshatraOptions = nakshatras.map((n, i) =>
+    `<option value="${n}">${n}</option>`
+  ).join('');
+
+  const total = state.cart.reduce((sum, item) => sum + item.price, 0);
+
+  const screen = document.getElementById('screen-entry');
+  screen.innerHTML = `
+    <div class="screen-main">
+      <div class="split-layout">
+        <!-- Column 1: Devotee Details -->
+        <div class="split-col">
+          <div class="section-title" style="margin-bottom:8px;">${t('enterDetails')}</div>
+          <button class="voice-order-btn" style="width:100%; margin-bottom:10px; margin-top:0; padding:10px;" onclick="startVoiceOrderFlow()">
+            <span class="voice-icon-pulsing">🎤</span>
+            ${t('voiceOrder')} (Quick Add)
+          </button>
+
+          <div class="form-card">
+            <div style="text-align:center; margin-bottom: 12px;">
+              <div class="current-service-badge">
+                ${state.service.icon} ${enT(state.service.id) || state.service.name} — ₹${state.service.price}
+              </div>
+            </div>
+            
+            <div class="form-group" style="margin-bottom:10px;">
+              <label for="devotee-name" style="margin-bottom:5px; font-size:0.85rem;">${t('devoteeName')}</label>
+              <div class="input-wrapper">
+                <input type="text" id="devotee-name" placeholder="${t('enterName')}" autocomplete="off" style="padding:10px 14px; font-size:0.9rem;">
+                <button class="btn-voice" style="width:40px; height:40px; font-size:16px;" onclick="startVoiceInput('name')" title="${t('voiceInput')}">
+                  🎤
+                </button>
+              </div>
+            </div>
+
+            <div class="form-group" style="margin-bottom:10px;">
+              <label for="devotee-star" style="margin-bottom:5px; font-size:0.85rem;">${t('selectStar')}</label>
+              <div class="input-wrapper">
+                <select id="devotee-star" style="padding:10px 14px; font-size:0.9rem;">
+                  <option value="">${t('chooseStar')}</option>
+                  ${nakshatraOptions}
+                </select>
+                <button class="btn-voice" style="width:40px; height:40px; font-size:16px;" onclick="startVoiceInput('star')" title="${t('voiceInput')}">
+                  🎤
+                </button>
+              </div>
+            </div>
+
+            <button class="btn btn-primary btn-full" onclick="addDevoteeToCart()" style="padding:10px; font-size:0.9rem;">
+              ➕ ${t('addToCart')}
+            </button>
+          </div>
+        </div>
+
+        <!-- Column 2: Cart -->
+        <div class="split-col">
+           <div class="section-title" style="margin-bottom:8px;">🛒 ${t('cart')}</div>
+           <div class="cart-sidebar">
+            <div class="cart-items-scroll">
+              ${state.cart.length === 0 ? `
+                <div class="cart-sidebar-empty" style="text-align:center; padding:40px 0; color:var(--text-muted);">
+                  <div class="empty-icon" style="font-size:40px; opacity:0.3;">🛒</div>
+                  <p>Empty</p>
+                </div>
+              ` : state.cart.map(item => `
+                <div class="cart-item" style="padding:8px; gap:8px;">
+                  <div class="cart-item-info">
+                    <div class="cart-item-name" style="font-size:0.8rem;">${item.name}</div>
+                    <div class="cart-item-detail" style="font-size:0.65rem;">${item.serviceIcon} ${enT(item.service) || item.serviceName} • ${item.starEn || item.star}</div>
+                  </div>
+                  <span class="cart-item-price" style="font-size:0.8rem;">₹${item.price}</span>
+                  <button class="cart-item-remove" style="font-size:0.8rem;" onclick="removeDevotee(${item.id})">✕</button>
+                </div>
+              `).join('')}
+            </div>
+            ${state.cart.length > 0 ? `
+              <div class="cart-sidebar-total" style="padding:10px 15px;">
+                <span class="total-label" style="font-size:0.8rem;">Total</span>
+                <span class="total-amount" style="font-size:1.1rem;">₹${total}</span>
+              </div>
+            ` : ''}
+          </div>
+        </div>
+
+        <!-- Column 3: Payment -->
+        <div class="split-col">
+          <div class="section-title" style="margin-bottom:8px;">💳 Payment</div>
+          ${state.cart.length > 0 ? renderPaymentSection(total) : `
+            <div class="form-card" style="display:flex; flex-direction:column; align-items:center; justify-content:center; height:300px; color:var(--text-muted); opacity:0.5;">
+               <div style="font-size:32px;">🛒</div>
+               <p style="font-size:0.85rem;">Add items to pay</p>
+            </div>
+          `}
+        </div>
+      </div>
+    </div>
+  `;
+  showScreen('screen-entry');
+}
+
+function renderPaymentSection(total) {
+  const upiId = state.config.upiId || 'temple@upi';
+  const merch = state.config.merchantName || 'Swami Ayyappa Temple';
+  const upiLink = `upi://pay?pa=${upiId}&pn=${encodeURIComponent(merch)}&am=${total}&cu=INR&tn=${encodeURIComponent('Offering')}`;
+  const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${encodeURIComponent(upiLink)}`;
+
+  return `
+    <div class="form-card" style="text-align:center; height:100%; display:flex; flex-direction:column; justify-content:center; padding:12px; margin-top:0; max-width:320px; margin-left:auto; margin-right:auto;">
+       <div>
+         <h4 style="margin-bottom:10px; color:var(--primary-dark); font-size:0.9rem;">Secure UPI Payment</h4>
+         <div class="upi-qr" style="max-width:140px; margin:0 auto; border:1px solid var(--border-light); padding:5px; background:white;">
+            <img src="${qrUrl}" alt="QR" style="width:100%;">
+         </div>
+         <div style="margin-top:8px; font-size:0.8rem; font-weight:600; color:var(--text-muted);">${upiId}</div>
+       </div>
+       <button class="btn btn-success btn-full" onclick="generateInvoiceAndPrint()" style="margin-top:10px; padding:12px; font-size:0.95rem;">
+         💳 Pay & Print Invoice
+       </button>
+    </div>
+  `;
+}
+
+function addDevoteeToCart() {
+  const name= document.getElementById('devotee-name').value.trim();
+  const star= document.getElementById('devotee-star').value;
+  const starIdx = document.getElementById('devotee-star').selectedIndex;
+  const starEn = (starIdx > 0) ? NAKSHATRAS.en[starIdx - 1] : star;
+
+  if(!name || !star) {
+    showToast('Name and Star required', 'error');
+    return;
+  }
+  state.cart.push({
+    id: state.nextId++,
+    service: state.service.id,
+    serviceName: state.service.name,
+    serviceIcon: state.service.icon,
+    name: name,
+    star: star,
+    starEn: starEn,
+    price: state.service.price
+  });
+  renderEntryScreen();
+}
+
+function removeDevotee(id) {
+  state.cart = state.cart.filter(c => c.id !== id);
+  renderEntryScreen();
+}
+
+async function generateInvoiceAndPrint() {
+  if(state.cart.length === 0) return;
+  
+  // Save to DB
+  state.invoiceNo = generateInvoiceNo();
+  const date = formatDate();
+  const orderData = {
+    invoiceNo: state.invoiceNo,
+    date: date,
+    items: state.cart,
+    totalAmount: state.cart.reduce((s,i)=>s+i.price,0),
+    paymentStatus: 'paid'
+  };
+  
+  await saveOrder(orderData);
+  showInvoiceModal();
+}
+
+function removeFromCart(id) {
+  state.cart = state.cart.filter(item => item.id !== id);
+  renderCartScreen();
+}
+
+function clearCart() {
+  state.cart = [];
+  renderCartScreen();
+}
+
+// ═══════════════════════════════════════════════════════════
+//  SCREEN 3: INVOICE & PRINT
+// ═══════════════════════════════════════════════════════════
+function showInvoiceModal(historicalOrder = null) {
+  const items = historicalOrder ? historicalOrder.items : state.cart;
+  const total = items.reduce((sum, item) => sum + item.price, 0);
+  const date = historicalOrder ? historicalOrder.date : formatDate();
+  const invoiceNo = historicalOrder ? historicalOrder.invoiceNo : state.invoiceNo;
+
+  const rows = items.map((item, idx) => `
+    <tr>
+      <td style="padding:6px;">${idx + 1}</td>
+      <td style="padding:6px;">${item.serviceIcon} ${enT(item.service) || item.serviceName}</td>
+      <td style="padding:6px;">${item.name}</td>
+      <td style="padding:6px;">${item.starEn || getEnglishStarName(item.star)}</td>
+      <td style="padding:6px; text-align:right">₹${item.price}</td>
+    </tr>
+  `).join('');
+
+  const modalOverlay = document.getElementById('invoice-modal-overlay');
+  const modalContent = document.getElementById('invoice-modal-content');
+
+  if (!modalOverlay || !modalContent) return;
+
+  modalContent.innerHTML = `
+    <div class="invoice-container" style="max-width:100%; padding:0;">
+      <div class="invoice-card" id="invoice-content" style="box-shadow:none; border:none; padding:10px;">
+        <div class="invoice-header" style="margin-bottom:10px;">
+          <div style="font-size: 32px; margin-bottom: 4px;">🙏</div>
+          <h2 style="font-size:1.05rem;">${enT('invoiceTitle')}</h2>
+          <div class="invoice-subtitle" style="font-size:0.75rem;">Sabarimala Sannidhanam Online</div>
+        </div>
+
+        <div class="invoice-meta" style="margin-bottom:10px; padding:6px 12px; background:var(--bg-secondary); border-radius:8px; display:flex; justify-content:space-between;">
+          <div style="text-align:left;">
+            <div class="meta-label" style="font-size:0.65rem; color:var(--text-muted);">${enT('invoiceNo')}</div>
+            <div class="meta-value" style="font-size:0.85rem; font-weight:700;">${invoiceNo}</div>
+          </div>
+          <div style="text-align:right;">
+            <div class="meta-label" style="font-size:0.65rem; color:var(--text-muted);">${enT('date')}</div>
+            <div class="meta-value" style="font-size:0.85rem; font-weight:700;">${date}</div>
+          </div>
+        </div>
+
+        <table class="invoice-table" style="width:100%; border-collapse:collapse; margin-bottom:10px; font-size:0.85rem;">
+          <thead>
+            <tr style="border-bottom:1px solid var(--border);">
+              <th style="padding:6px; text-align:left;">${enT('slNo')}</th>
+              <th style="padding:6px; text-align:left;">${enT('service')}</th>
+              <th style="padding:6px; text-align:left;">${enT('name')}</th>
+              <th style="padding:6px; text-align:left;">${enT('star')}</th>
+              <th style="padding:6px; text-align:right;">${enT('price')}</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows}
+          </tbody>
+        </table>
+
+        <div class="invoice-total" style="padding:10px 0; border-top:1px solid var(--primary); text-align:right;">
+          <div class="total-text" style="font-size:0.9rem; color:var(--text-muted);">${enT('grandTotal')} (Paid)</div>
+          <div class="total-amount" style="font-size:1.6rem; font-weight:800; color:var(--secondary);">₹${total}</div>
+        </div>
+      </div>
+
+      <div class="btn-group no-print" style="margin-top:15px; display:flex; gap:10px; width:100%;">
+        <button class="btn btn-primary" onclick="printInvoice()" style="flex:1; padding:12px; font-size:0.9rem; justify-content:center;">
+          🖨️ Print Receipt
+        </button>
+        <button class="btn btn-secondary" onclick="closeInvoiceModal()" style="flex:1; padding:12px; font-size:0.9rem; justify-content:center;">
+          🏠 Back to Home
+        </button>
+      </div>
+    </div>
+  `;
+  modalOverlay.classList.add('active');
+  if (!historicalOrder) {
+    showToast('Order Processed Successfully ✅');
+  }
+}
+
+function closeInvoiceModal() {
+  const modalOverlay = document.getElementById('invoice-modal-overlay');
+  if (modalOverlay) modalOverlay.classList.remove('active');
+  
+  // If we were in the middle of a checkout (cart not empty), clear and reset
+  if (state.cart.length > 0) {
+    state.cart = [];
+    state.service = null;
+    state.invoiceNo = null;
+    renderServiceScreen();
+  }
+}
+
+function renderInvoiceScreen() {
+  // Deprecated - using showInvoiceModal instead
+  showInvoiceModal();
+}
+
+function resetFlow() {
+  state.cart = [];
+  state.service = null;
+  state.invoiceNo = null;
+  renderServiceScreen();
+}
+
+function printInvoice() {
+  window.print();
+}
+
+function startNewOrder() {
+  state.cart = [];
+  state.service = null;
+  state.invoiceNo = null;
+  state.nextId = 1;
+  renderServiceScreen();
+}
+
+// ═══════════════════════════════════════════════════════════
+//  SCREEN 6: ORDERS HISTORY
+// ═══════════════════════════════════════════════════════════
+async function renderOrdersScreen() {
+  const screen = document.getElementById('screen-orders');
+
+  // Show loading state
+  screen.innerHTML = `
+    <div class="screen-main">
+      <div style="flex:1; display:flex; align-items:center; justify-content:center;">
+        <div style="text-align:center; color:var(--text-muted);">
+          <div style="font-size:40px; margin-bottom:12px;">⏳</div>
+          <p>${enT('loading')}...</p>
+        </div>
+      </div>
+    </div>
+  `;
+  showScreen('screen-orders');
+
+  // Fetch orders
+  const orders = await getOrders(100);
+  state.recentOrders = orders; // Cache for re-printing
+
+  // Calculate summary
+  const totalOrders = orders.length;
+  const totalRevenue = orders.reduce((sum, o) => sum + (o.totalAmount || 0), 0);
+  const totalItems = orders.reduce((sum, o) => sum + (o.itemCount || 0), 0);
+
+  let ordersContent = '';
+  if (orders.length === 0) {
+    ordersContent = `
+      <div class="cart-empty">
+        <div class="empty-icon">📋</div>
+        <p>${enT('noOrders')}</p>
+      </div>
+    `;
+  } else {
+    const orderRows = orders.map((order, idx) => {
+      const itemsList = (order.items || []).map(item =>
+        `<div style="font-size:0.85rem; color:var(--text-light); padding:2px 0;">
+          ${item.serviceIcon || '🕉️'} ${item.name} — ${item.starEn || getEnglishStarName(item.star)} (${enT(item.service) || item.serviceName})
+        </div>`
+      ).join('');
+
+      return `
+        <tr>
+          <td>${idx + 1}</td>
+          <td>
+            <strong>${order.invoiceNo || 'N/A'}</strong>
+            <div style="font-size:0.8rem; color:var(--text-muted);">${order.date || ''}</div>
+          </td>
+          <td>${itemsList}</td>
+          <td>${order.itemCount || 0}</td>
+          <td style="text-align:right;"><strong>₹${order.totalAmount || 0}</strong></td>
+          <td>
+            <span class="status-badge ${order.paymentStatus === 'paid' ? 'status-paid' : 'status-pending'}">
+              ${order.paymentStatus === 'paid' ? '✅ Paid' : '⏳ Pending'}
+            </span>
+          </td>
+          <td>
+            <button class="btn btn-primary" style="padding:6px 12px; font-size:0.75rem;" onclick="showInvoiceModal(state.recentOrders[${idx}])">
+              🖨️ Re-print
+            </button>
+          </td>
+        </tr>
+      `;
+    }).join('');
+
+    ordersContent = `
+      <div class="orders-summary">
+        <div class="summary-card">
+          <div class="summary-icon">📋</div>
+          <div class="summary-value">${totalOrders}</div>
+          <div class="summary-label">${enT('totalOrders')}</div>
+        </div>
+        <div class="summary-card">
+          <div class="summary-icon">🙏</div>
+          <div class="summary-value">${totalItems}</div>
+          <div class="summary-label">${enT('totalOfferings')}</div>
+        </div>
+        <div class="summary-card">
+          <div class="summary-icon">💰</div>
+          <div class="summary-value">₹${totalRevenue}</div>
+          <div class="summary-label">${enT('totalRevenue')}</div>
+        </div>
+      </div>
+      <div style="overflow-x: auto;">
+        <table class="cart-table orders-table">
+          <thead>
+            <tr>
+              <th>${enT('srNo')}</th>
+              <th>${enT('invoiceNo')}</th>
+              <th>${enT('offerings')}</th>
+              <th>${enT('items')}</th>
+              <th style="text-align:right;">${enT('amount')}</th>
+              <th>${enT('status')}</th>
+              <th>${enT('actions')}</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${orderRows}
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  screen.innerHTML = `
+    <div class="nav-bar">
+      <div class="nav-left">
+        <span style="font-size:24px">📋</span>
+        <span class="nav-title">${t('orderHistory')}</span>
+      </div>
+      <div class="nav-right">
+        <button class="btn-nav" onclick="renderServiceScreen()">
+          ◀ ${t('backToHome')}
+        </button>
+      </div>
+    </div>
+    <div class="screen-main">
+      <div class="section-title">${t('orderHistory')}</div>
+      <div class="cart-container" style="max-width:1000px;">
+        <div class="cart-card">
+          ${ordersContent}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+// ═══════════════════════════════════════════════════════════
+//  VOICE RECOGNITION & SYNTHESIS (Sarvam.ai Powered)
+// ═══════════════════════════════════════════════════════════
+
+// Check support
+const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+let recognition = null;
+let isListening = false;
+
+// ── Voice Engine API Keys ──
+let SARVAM_API_KEY = '';
+let GOOGLE_API_KEY = '';
+let OPENAI_API_KEY = '';
+let REVERIE_API_KEY = '';
+let REVERIE_APP_ID = '';
+let mediaRecorder = null;
+
+// Sarvam.ai language codes (BCP-47)
+const SARVAM_LANG_CODES = {
+  en: 'en-IN',
+  ta: 'ta-IN',
+  te: 'te-IN',
+  ml: 'ml-IN',
+  kn: 'kn-IN'
+};
+
+// Sarvam TTS speaker voices - 'meera' is the high-quality multilingual female voice
+const SARVAM_VOICES = {
+  en: 'meera',
+  ta: 'meera',
+  te: 'meera',
+  ml: 'meera',
+  kn: 'meera'
+};
+
+
+function setupVoiceOverlay() {
+  // Voice overlay is already in HTML
+}
+
+// ── Voice Cache & Quality Ranking ──
+let voiceCache = {};
+let voicesLoaded = false;
+
+// Known high-quality voice name patterns for Indian languages
+const PREFERRED_VOICE_PATTERNS = {
+  'ta': ['Google தமிழ்', 'Google Tamil', 'Microsoft Pattara', 'Pattara', 'Tamil', 'தமிழ்'],
+  'te': ['Google తెలుగు', 'Google Telugu', 'Microsoft Shruti', 'Shruti', 'Telugu', 'తెలుగు'],
+  'ml': ['Google മലയാളം', 'Google Malayalam', 'Microsoft Rajeev', 'Rajeev', 'Malayalam', 'മലയാളം'],
+  'kn': ['Google ಕನ್ನಡ', 'Google Kannada', 'Microsoft Sapna', 'Sapna', 'Kannada', 'ಕನ್ನಡ'],
+  'en': ['Google US English', 'Google UK English Female', 'Google India English', 'Microsoft Ravi', 'Microsoft Heera', 'Ravi', 'Heera', 'English India']
+};
+
+// Speech rate per language for natural pronunciation
+const SPEECH_RATE = {
+  'en': 0.95,
+  'ta': 0.85,
+  'te': 0.85,
+  'ml': 0.82,
+  'kn': 0.85
+};
+
+function loadAndCacheVoices() {
+  const voices = window.speechSynthesis.getVoices();
+  if (!voices.length) return;
+
+  voicesLoaded = true;
+  voiceCache = {};
+
+  // Log all available voices for debugging
+  console.log('🎤 Available voices:');
+  voices.forEach(v => {
+    console.log(`  [${v.lang}] ${v.name} ${v.localService ? '(local)' : '(online)'} ${v.default ? '★ default' : ''}`);
+  });
+
+  // Score and cache best voice for each language
+  Object.keys(LANG_CODES).forEach(lang => {
+    const langCode = LANG_CODES[lang];
+    const langPrefix = langCode.split('-')[0];
+    const preferred = PREFERRED_VOICE_PATTERNS[langPrefix] || [];
+
+    // Find all matching voices for this language
+    const candidates = voices.filter(v => {
+      const vLang = v.lang.toLowerCase();
+      const prefix = langPrefix.toLowerCase();
+      return vLang === langCode.toLowerCase() ||
+        vLang.startsWith(prefix + '-') ||
+        vLang === prefix;
+    });
+
+    if (candidates.length === 0) {
+      console.warn(`  ⚠ No voice found for ${lang} (${langCode})`);
+      return;
+    }
+
+    // Score each candidate voice
+    const scored = candidates.map(v => {
+      let score = 0;
+      const name = v.name.toLowerCase();
+
+      // Exact lang match bonus
+      if (v.lang.toLowerCase() === langCode.toLowerCase()) score += 50;
+
+      // Preferred voice name patterns (highest quality)
+      preferred.forEach((pattern, idx) => {
+        if (v.name.includes(pattern) || name.includes(pattern.toLowerCase())) {
+          score += 100 - idx * 5;  // Earlier in list = higher preference
+        }
+      });
+
+      // Google voices are generally higher quality
+      if (name.includes('google')) score += 40;
+
+      // Microsoft voices are also good
+      if (name.includes('microsoft')) score += 30;
+
+      // Online voices (not local) tend to sound better
+      if (!v.localService) score += 20;
+
+      // Female voices often have clearer pronunciation for Indian languages
+      if (name.includes('female') || name.includes('woman')) score += 5;
+
+      return { voice: v, score };
+    });
+
+    // Sort by score descending
+    scored.sort((a, b) => b.score - a.score);
+
+    voiceCache[lang] = scored[0].voice;
+    console.log(`  ✅ Best voice for ${lang}: "${scored[0].voice.name}" [${scored[0].voice.lang}] (score: ${scored[0].score})`);
+  });
+}
+
+function getBestVoice(langCode) {
+  const lang = state.language || 'en';
+
+  // Return cached voice if available
+  if (voiceCache[lang]) return voiceCache[lang];
+
+  // Fallback: try loading voices again
+  if (!voicesLoaded) loadAndCacheVoices();
+  if (voiceCache[lang]) return voiceCache[lang];
+
+  // Last resort: basic matching
+  const voices = window.speechSynthesis.getVoices();
+  const langPrefix = langCode.split('-')[0];
+  return voices.find(v => v.lang.startsWith(langPrefix)) ||
+    voices.find(v => v.lang.toLowerCase().startsWith(langPrefix.toLowerCase())) ||
+    null;
+}
+
+// ── Sarvam TTS Audio Player ──
+let _sarvamAudioPlayer = null;
+
+function speak(text) {
+  // Clear any existing browser speech to avoid overlap
+  if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+  
+  // If Sarvam API key is available, use Sarvam TTS
+  if (SARVAM_API_KEY) {
+    return speakWithSarvam(text);
+  }
+
+  // Fallback to browser speechSynthesis
+  return speakWithBrowser(text);
+}
+
+async function speakWithSarvam(text) {
+  try {
+    const langCode = SARVAM_LANG_CODES[state.language] || 'en-IN';
+    const speaker = SARVAM_VOICES[state.language] || 'meera';
+
+    const res = await fetch('https://api.sarvam.ai/text-to-speech', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'api-subscription-key': SARVAM_API_KEY
+      },
+      body: JSON.stringify({
+        text: text,
+        target_language_code: langCode,
+        speaker: speaker,
+        model: 'bulbul:v2'
+      })
+    });
+
+    if (!res.ok) {
+      console.warn('Sarvam TTS API call failed');
+      return null; // Let the caller handle fallback
+    }
+
+    const data = await res.json();
+    if (data.audios && data.audios[0]) {
+      if (_sarvamAudioPlayer) {
+        _sarvamAudioPlayer.pause();
+        _sarvamAudioPlayer = null;
+      }
+      _sarvamAudioPlayer = new Audio('data:audio/wav;base64,' + data.audios[0]);
+      _sarvamAudioPlayer.play();
+      return _sarvamAudioPlayer;
+    }
+    return null;
+  } catch (e) {
+    console.warn('Sarvam TTS error:', e.message);
+    return null;
+  }
+}
+
+async function startVoiceOrderFlow() {
+  if (!SpeechRecognition && !SARVAM_API_KEY) {
+    showToast(t('noVoiceSupport'), 'error');
+    return;
+  }
+
+  // Ensure we are on offering screen
+  const entryScreen = document.getElementById('screen-entry');
+  if (!entryScreen || !entryScreen.classList.contains('active')) {
+    showToast('Voice order is only available on the Offering screen', 'warning');
+    return;
+  }
+
+  const overlay = document.getElementById('voice-overlay');
+  const statusEl = document.getElementById('voice-status');
+  const promptEl = document.getElementById('voice-prompt');
+  const resultEl = document.getElementById('voice-result');
+
+  overlay.classList.add('active');
+  resultEl.textContent = '';
+  
+  try {
+    // 1. Ask for Name
+    statusEl.textContent = t('voiceSpeaking');
+    promptEl.textContent = t('voicePromptName');
+    await speakAndWait(t('voicePromptName'));
+    
+    statusEl.textContent = t('voiceListening');
+    const name = await listenForSpeech();
+    
+    if (!name) {
+      statusEl.textContent = '❌ No name detected';
+      setTimeout(() => closeVoiceOverlay(), 1200);
+      return;
+    }
+    
+    document.getElementById('devotee-name').value = name;
+    statusEl.textContent = `${t('voiceConfirmName')}: ${name}`;
+    await speakAndWait(`${t('voiceConfirmName')} ${name}`);
+
+    // 2. Ask for Star - with retry loop
+    let starRecognized = false;
+    let attempts = 0;
+    while (!starRecognized && attempts < 3) {
+      statusEl.textContent = t('voiceSpeaking');
+      resultEl.textContent = ''; // Clear previous transcript
+      promptEl.textContent = attempts === 0 ? t('voicePromptStar') : t('voiceRetryStar');
+      await speakAndWait(promptEl.textContent);
+      
+      statusEl.textContent = t('voiceListening');
+      const starInput = await listenForSpeech();
+      
+      if (starInput) {
+        const matchedIndex = findNakshatraIndexUniversal(starInput);
+        if (matchedIndex >= 0) {
+          const nakshatrasInCurrentLang = getNakshatras();
+          const starName = nakshatrasInCurrentLang[matchedIndex];
+          document.getElementById('devotee-star').value = starName;
+          statusEl.textContent = `${t('voiceConfirmStar')}: ${starName}`;
+          await speakAndWait(`${t('voiceConfirmStar')} ${starName}`);
+          
+          starRecognized = true;
+          // 3. Auto Add to Cart
+          addDevoteeToCart();
+          statusEl.textContent = '✅ Added to Cart';
+          await speakAndWait(t('confirmAdd'));
+          closeVoiceOverlay(); // Close immediately on success
+          return;
+        } else {
+          statusEl.textContent = t('voiceStarNotRecognized');
+          await speakAndWait(t('voiceStarNotRecognized'));
+          attempts++;
+        }
+      } else {
+        attempts++;
+      }
+    }
+
+    if (!starRecognized) {
+      statusEl.textContent = '❌ Could not recognize star';
+      setTimeout(() => closeVoiceOverlay(), 1500);
+    }
+  } catch (e) {
+    console.error('Voice Order Flow Error:', e);
+    statusEl.textContent = '❌ Error occurred';
+    closeVoiceOverlay();
+  }
+}
+
+function speakWithBrowser(text) {
+  if (!('speechSynthesis' in window)) return;
+  window.speechSynthesis.cancel();
+  const utterance = new SpeechSynthesisUtterance(text);
+  utterance.volume = 1.0; // MAX Volume for crowded places
+  const langCode = LANG_CODES[state.language] || 'en-IN';
+  utterance.lang = langCode;
+  utterance.rate = 0.95; // Slightly slower for clarity
+  const bestVoice = getBestVoice(langCode);
+  if (bestVoice) utterance.voice = bestVoice;
+  window.speechSynthesis.speak(utterance);
+  return utterance;
+}
+
+function startVoiceInput(field) {
+  if (!SpeechRecognition && !SARVAM_API_KEY) {
+    showToast(t('noVoiceSupport'), 'error');
+    return;
+  }
+
+  const overlay = document.getElementById('voice-overlay');
+  const statusEl = document.getElementById('voice-status');
+  const promptEl = document.getElementById('voice-prompt');
+  const resultEl = document.getElementById('voice-result');
+
+  statusEl.textContent = t('voiceListening');
+  promptEl.textContent = field === 'name' ? t('voicePromptName') : t('voicePromptStar');
+  resultEl.textContent = '';
+
+  overlay.classList.add('active');
+
+  // Speak the prompt first, then start listening
+  const prompt = field === 'name' ? t('voicePromptName') : t('voicePromptStar');
+
+  const utterance = speak(prompt);
+
+  const startListeningFn = () => {
+    beginRecognition(field);
+  };
+
+  if (utterance && window.speechSynthesis.speaking) {
+    utterance.onend = startListeningFn;
+    // Fallback timeout
+    setTimeout(() => {
+      if (!isListening) startListeningFn();
+    }, 3000);
+  } else {
+    setTimeout(startListeningFn, 500);
+  }
+}
+
+function beginRecognition(field) {
+  if (isListening) return;
+
+  if (SARVAM_API_KEY) {
+    startSarvamSTT(field);
+  } else {
+    startWebSpeechAPI(field);
+  }
+}
+
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => resolve(reader.result);
+    reader.onerror = reject;
+    reader.readAsDataURL(blob);
+  });
+}
+
+// ── Sarvam.ai Speech-to-Text (Saaras v3) ──
+async function startSarvamSTT(field) {
+  const statusEl = document.getElementById('voice-status');
+  const resultEl = document.getElementById('voice-result');
+  isListening = true;
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    mediaRecorder = new MediaRecorder(stream, { mimeType: 'audio/webm;codecs=opus' });
+    const audioChunks = [];
+
+    mediaRecorder.ondataavailable = event => {
+      if (event.data.size > 0) audioChunks.push(event.data);
+    };
+
+    mediaRecorder.onstop = async () => {
+      statusEl.textContent = t('processing');
+      const audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
+      const langCode = SARVAM_LANG_CODES[state.language] || 'en-IN';
+
+      try {
+        // Sarvam STT uses multipart form-data
+        const formData = new FormData();
+        formData.append('file', audioBlob, 'audio.webm');
+        formData.append('model', 'saaras:v2');
+        formData.append('language_code', langCode);
+
+        const response = await fetch('https://api.sarvam.ai/speech-to-text/transcribe', {
+          method: 'POST',
+          headers: {
+            'api-subscription-key': SARVAM_API_KEY
+          },
+          body: formData
+        });
+
+        if (!response.ok) {
+          const errData = await response.json().catch(() => ({}));
+          console.warn('Sarvam STT error:', errData);
+          throw new Error(errData.error || `HTTP ${response.status}`);
+        }
+
+        const data = await response.json();
+        if (data.transcript) {
+          resultEl.textContent = data.transcript;
+          processVoiceResult(field, data.transcript.trim());
+          console.log('🎯 Sarvam STT result:', data.transcript);
+        } else {
+          console.warn('Sarvam STT: no transcript, falling back');
+          isListening = false;
+          startWebSpeechAPI(field);
+        }
+      } catch (err) {
+        console.error('Sarvam STT failed:', err.message, '- falling back to Web Speech');
+        isListening = false;
+        startWebSpeechAPI(field);
+      }
+    };
+
+    mediaRecorder.start();
+    statusEl.textContent = t('voiceListening');
+
+    // Record for 5 seconds (Sarvam REST supports up to 30s)
+    setTimeout(() => {
+      if (mediaRecorder && mediaRecorder.state === 'recording') {
+        mediaRecorder.stop();
+        stream.getTracks().forEach(track => track.stop());
+      }
+    }, 5000);
+
+  } catch (err) {
+    console.error('Mic access failed:', err);
+    isListening = false;
+    startWebSpeechAPI(field);
+  }
+}
+
+function startWebSpeechAPI(field) {
+  if (isListening || !SpeechRecognition) return;
+
+  recognition = new SpeechRecognition();
+  recognition.lang = LANG_CODES[state.language] || 'en-IN';
+  recognition.interimResults = true;
+  recognition.maxAlternatives = 3;
+  recognition.continuous = false;
+
+  const resultEl = document.getElementById('voice-result');
+  const statusEl = document.getElementById('voice-status');
+
+  isListening = true;
+
+  recognition.onresult = (event) => {
+    let transcript = '';
+    for (let i = event.resultIndex; i < event.results.length; i++) {
+      transcript += event.results[i][0].transcript;
+    }
+    resultEl.textContent = transcript;
+
+    if (event.results[event.results.length - 1].isFinal) {
+      processVoiceResult(field, transcript.trim());
+    }
+  };
+
+  recognition.onerror = (event) => {
+    console.error('Speech recognition error:', event.error);
+    isListening = false;
+    if (event.error !== 'aborted') {
+      statusEl.textContent = '❌ Error';
+      setTimeout(() => closeVoiceOverlay(), 1500);
+    }
+  };
+
+  recognition.onend = () => {
+    isListening = false;
+  };
+
+  try {
+    const stopBtn = document.getElementById('voice-stop-btn');
+    if (stopBtn) stopBtn.style.display = 'block';
+
+    recognition.start();
+    statusEl.textContent = t('voiceListening');
+  } catch (e) {
+    console.error('Failed to start recognition:', e);
+    isListening = false;
+  }
+}
+
+function stopCurrentRecording() {
+  const stopBtn = document.getElementById('voice-stop-btn');
+  if (stopBtn) stopBtn.style.display = 'none';
+
+  if (recognition) {
+    try { recognition.stop(); } catch (e) { }
+  }
+  if (mediaRecorder && mediaRecorder.state === 'recording') {
+    try { mediaRecorder.stop(); } catch (e) { }
+  }
+  if (window._audioContext) {
+    try { window._audioContext.close(); window._audioContext = null; } catch (e) { }
+  }
+  const volBar = document.getElementById('volume-bar');
+  if (volBar) volBar.style.width = '0%';
+  isListening = false;
+}
+
+function startVolumeMeter(stream) {
+  try {
+    const audioContext = new (window.AudioContext || window.webkitAudioContext)();
+    window._audioContext = audioContext;
+    const source = audioContext.createMediaStreamSource(stream);
+    const analyser = audioContext.createAnalyser();
+    analyser.fftSize = 256;
+    source.connect(analyser);
+
+    const bufferLength = analyser.frequencyBinCount;
+    const dataArray = new Uint8Array(bufferLength);
+    const volBar = document.getElementById('volume-bar');
+
+    function update() {
+      if (!isListening || !window._audioContext) return;
+      analyser.getByteFrequencyData(dataArray);
+      let sum = 0;
+      for (let i = 0; i < bufferLength; i++) sum += dataArray[i];
+      let average = sum / bufferLength;
+      
+      // Scale to 100%
+      let vol = Math.min(100, Math.pow(average / 128, 0.5) * 100);
+      if (volBar) volBar.style.width = vol + '%';
+      requestAnimationFrame(update);
+    }
+    update();
+  } catch (e) { console.warn('Volume meter failed:', e); }
+}
+
+function getSupportedMimeType() {
+  const types = [
+    'audio/webm;codecs=opus',
+    'audio/webm',
+    'audio/ogg;codecs=opus',
+    'audio/mp4',
+    'audio/aac'
+  ];
+  for (const type of types) {
+    if (MediaRecorder.isTypeSupported(type)) return type;
+  }
+  return '';
+}
+
+function processVoiceResult(field, transcript) {
+  const overlay = document.getElementById('voice-overlay');
+  const statusEl = document.getElementById('voice-status');
+
+  if (field === 'name') {
+    const nameInput = document.getElementById('devotee-name');
+    if (nameInput) {
+      nameInput.value = transcript;
+    }
+    statusEl.textContent = `${t('voiceConfirmName')}: ${transcript}`;
+    speak(`${t('voiceConfirmName')} ${transcript}`);
+    setTimeout(() => closeVoiceOverlay(), 2000);
+  } else if (field === 'star') {
+    const matchedIndex = findNakshatraIndexUniversal(transcript);
+    const starSelect = document.getElementById('devotee-star');
+
+    if (matchedIndex >= 0 && starSelect) {
+      const nakshatrasInCurrentLang = getNakshatras();
+      const starName = nakshatrasInCurrentLang[matchedIndex];
+      starSelect.value = starName; // Now matches <option value="Name">
+      statusEl.textContent = `${t('voiceConfirmStar')}: ${starName}`;
+      speak(`${t('voiceConfirmStar')} ${starName}`);
+    } else {
+      statusEl.textContent = transcript;
+    }
+    setTimeout(() => closeVoiceOverlay(), 2000);
+  }
+}
+
+// Common aliases for English recognition to handle STT variations
+const NAKSHATRA_ALIASES = {
+  "aswini": 0, "ashwin": 0, "aaswini": 0,
+  "barani": 1, "bharani": 1,
+  "krithika": 2, "kritika": 2, "karthika": 2,
+  "rohini": 3,
+  "mrigashira": 4, "mrigashirsham": 4,
+  "athira": 5, "ardhra": 5, "ardra": 5,
+  "punarvasu": 6,
+  "poosam": 7, "pushyam": 7, "pushya": 7,
+  "aayilyam": 8, "ashlesha": 8, "aslesha": 8,
+  "makam": 9, "magha": 9,
+  "pooram": 10, "purva phalguni": 10,
+  "uthram": 11, "uttara phalguni": 11,
+  "hastham": 12, "hastam": 12, "hasta": 12,
+  "chithirai": 13, "chitra": 13,
+  "swathi": 14, "swati": 14,
+  "vishakam": 15, "vishakha": 15,
+  "anusham": 16, "anuradha": 16,
+  "kettai": 17, "jyeshtha": 17,
+  "moolam": 18, "moola": 18,
+  "pooradam": 19, "purva ashadha": 19,
+  "uthiradam": 20, "uttara ashadha": 20,
+  "thiruvonam": 21, "shravana": 21,
+  "avittam": 22, "dhanishta": 22,
+  "shathayam": 23, "shatabhisha": 23,
+  "poorattathi": 24, "purva bhadrapada": 24,
+  "uthrattathi": 25, "uttara bhadrapada": 25,
+  "revathi": 26, "revati": 26
+};
+
+function findBestMatch(input, options) {
+  const normalizedInput = input.toLowerCase().trim();
+
+  // 1. Check direct aliases first (highest priority)
+  if (NAKSHATRA_ALIASES[normalizedInput] !== undefined) {
+    return NAKSHATRA_ALIASES[normalizedInput];
+  }
+
+  // 2. Exact match
+  let idx = options.findIndex(o => o.toLowerCase().trim() === normalizedInput);
+  if (idx >= 0) return idx;
+
+  // 3. Starts with match
+  idx = options.findIndex(o => o.toLowerCase().startsWith(normalizedInput) || normalizedInput.startsWith(o.toLowerCase()));
+  if (idx >= 0) return idx;
+
+  // 4. Contains match
+  idx = options.findIndex(o => o.toLowerCase().includes(normalizedInput) || normalizedInput.includes(o.toLowerCase()));
+  if (idx >= 0) return idx;
+
+  // 5. Levenshtein distance-based fuzzy match
+  let bestDist = Infinity;
+  let bestIdx = -1;
+  options.forEach((opt, i) => {
+    const normOpt = opt.toLowerCase().trim();
+    const dist = levenshtein(normalizedInput, normOpt);
+    // Allow more flexibility (60% match instead of 50%)
+    if (dist < bestDist && dist <= Math.max(normOpt.length * 0.6, 2)) {
+      bestDist = dist;
+      bestIdx = i;
+    }
+  });
+
+  return bestIdx;
+}
+
+function levenshtein(a, b) {
+  const matrix = [];
+  for (let i = 0; i <= b.length; i++) matrix[i] = [i];
+  for (let j = 0; j <= a.length; j++) matrix[0][j] = j;
+  for (let i = 1; i <= b.length; i++) {
+    for (let j = 1; j <= a.length; j++) {
+      if (b[i - 1] === a[j - 1]) {
+        matrix[i][j] = matrix[i - 1][j - 1];
+      } else {
+        matrix[i][j] = Math.min(
+          matrix[i - 1][j - 1] + 1,
+          matrix[i][j - 1] + 1,
+          matrix[i - 1][j] + 1
+        );
+      }
+    }
+  }
+  return matrix[b.length][a.length];
+}
+
+function closeVoiceOverlay() {
+  const overlay = document.getElementById('voice-overlay');
+  overlay.classList.remove('active');
+  if (recognition) {
+    try { recognition.abort(); } catch (e) { }
+  }
+  if (mediaRecorder && mediaRecorder.state === 'recording') {
+    try {
+      mediaRecorder.stop();
+      if (mediaRecorder.stream) mediaRecorder.stream.getTracks().forEach(t => t.stop());
+    } catch (e) { }
+  }
+  isListening = false;
+}
+
+// Bot flow removed as per request.
+// Field-level voice input (startVoiceInput) is still maintained.
+
+function speakAndWait(text) {
+  return new Promise(async (resolve) => {
+    // 1. Try Sarvam AI first if key exists
+    if (SARVAM_API_KEY) {
+      try {
+        const audio = await speakWithSarvam(text);
+        if (audio && audio instanceof Audio) {
+          audio.onended = () => {
+            _sarvamAudioPlayer = null;
+            setTimeout(resolve, 400);
+          };
+          audio.onerror = () => {
+            _sarvamAudioPlayer = null;
+            setTimeout(resolve, 100);
+          };
+          // Safety timeout for network issues
+          setTimeout(() => { if(_sarvamAudioPlayer === audio) resolve(); }, 12000);
+          return;
+        }
+      } catch (e) {
+        console.warn('Sarvam TTS wait failed, falling back:', e.message);
+      }
+    }
+
+    // 2. Browser Fallback
+    if (!('speechSynthesis' in window)) {
+      setTimeout(resolve, 1000);
+      return;
+    }
+
+    const utterance = speakWithBrowser(text);
+    if (!utterance) {
+      resolve();
+      return;
+    }
+
+    utterance.onend = () => setTimeout(resolve, 400);
+    utterance.onerror = () => setTimeout(resolve, 100);
+    // Safety timeout
+    setTimeout(resolve, 6000);
+  });
+}
+
+function listenForSpeechWeb() {
+  return new Promise((resolve) => {
+    if (!SpeechRecognition) {
+      resolve(null);
+      return;
+    }
+
+    const rec = new SpeechRecognition();
+    rec.lang = LANG_CODES[state.language] || 'en-IN';
+    rec.interimResults = true;
+    rec.maxAlternatives = 3;
+    rec.continuous = false;
+
+    const resultEl = document.getElementById('voice-result');
+    let finalTranscript = '';
+    let timeout;
+
+    rec.onresult = (event) => {
+      let transcript = '';
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        transcript += event.results[i][0].transcript;
+      }
+      if (resultEl) resultEl.textContent = transcript;
+
+      if (event.results[event.results.length - 1].isFinal) {
+        finalTranscript = transcript.trim();
+        clearTimeout(timeout);
+        setTimeout(() => resolve(finalTranscript), 500);
+      }
+    };
+
+    rec.onerror = (event) => {
+      console.error('Voice error:', event.error);
+      clearTimeout(timeout);
+      resolve(null);
+    };
+
+    rec.onend = () => {
+      clearTimeout(timeout);
+      if (finalTranscript) {
+        resolve(finalTranscript);
+      } else {
+        resolve(null);
+      }
+    };
+
+    const stopBtn = document.getElementById('voice-stop-btn');
+    if (stopBtn) stopBtn.style.display = 'block';
+
+    try {
+      rec.start();
+      isListening = true;
+      timeout = setTimeout(() => {
+        try { rec.stop(); } catch (e) { }
+      }, 10000); // Increased to 10s
+    } catch (e) {
+      resolve(null);
+    }
+  });
+}
+
+// ── Sarvam.ai STT ──
+function listenForSpeechSarvam() {
+  return new Promise(async (resolve) => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ 
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } 
+      });
+      startVolumeMeter(stream);
+      const mimeType = getSupportedMimeType();
+      mediaRecorder = new MediaRecorder(stream, { mimeType });
+      const chunks = [];
+      const resultEl = document.getElementById('voice-result');
+
+      const stopBtn = document.getElementById('voice-stop-btn');
+      if (stopBtn) stopBtn.style.display = 'block';
+
+      mediaRecorder.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data); };
+
+      mediaRecorder.onstop = async () => {
+        if (stopBtn) stopBtn.style.display = 'none';
+        const audioBlob = new Blob(chunks, { type: mimeType });
+        const langCode = SARVAM_LANG_CODES[state.language] || 'en-IN';
+
+        try {
+          const formData = new FormData();
+          formData.append('file', audioBlob, 'audio.webm');
+          formData.append('model', 'saaras:v2');
+          formData.append('language_code', langCode);
+
+          const response = await fetch('https://api.sarvam.ai/speech-to-text/transcribe', {
+            method: 'POST',
+            headers: { 'api-subscription-key': SARVAM_API_KEY },
+            body: formData
+          });
+
+          if (response.ok) {
+            const data = await response.json();
+            if (data.transcript) {
+              if (resultEl) resultEl.textContent = data.transcript;
+              resolve(data.transcript.trim());
+              return;
+            }
+          }
+          resolve(null);
+        } catch { resolve(null); }
+      };
+
+      mediaRecorder.start();
+      isListening = true;
+      setTimeout(() => {
+        if (mediaRecorder && mediaRecorder.state === 'recording') {
+          mediaRecorder.stop();
+          stream.getTracks().forEach(t => t.stop());
+        }
+      }, 10000);
+    } catch { resolve(null); }
+  });
+}
+
+// ── Google Cloud STT ──
+function listenForSpeechGoogle() {
+  return new Promise(async (resolve) => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ 
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } 
+      });
+      startVolumeMeter(stream);
+      const mimeType = getSupportedMimeType();
+      mediaRecorder = new MediaRecorder(stream, { mimeType });
+      const chunks = [];
+      const resultEl = document.getElementById('voice-result');
+
+      const stopBtn = document.getElementById('voice-stop-btn');
+      if (stopBtn) stopBtn.style.display = 'block';
+
+      mediaRecorder.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data); };
+
+      mediaRecorder.onstop = async () => {
+        if (stopBtn) stopBtn.style.display = 'none';
+        const audioBlob = new Blob(chunks, { type: mimeType });
+        const reader = new FileReader();
+        reader.readAsDataURL(audioBlob);
+        reader.onloadend = async () => {
+          const base64Audio = reader.result.split(',')[1];
+          const langCode = LANG_CODES[state.language] || 'en-IN';
+
+          try {
+            const response = await fetch(`https://speech.googleapis.com/v1/speech:recognize?key=${GOOGLE_API_KEY}`, {
+              method: 'POST',
+              body: JSON.stringify({
+                config: {
+                  encoding: mimeType.includes('mp4') || mimeType.includes('aac') ? 'MP3' : 'WEBM_OPUS',
+                  sampleRateHertz: 48000,
+                  languageCode: langCode,
+                  enableAutomaticPunctuation: true
+                },
+                audio: { content: base64Audio }
+              })
+            });
+
+            if (response.ok) {
+              const data = await response.json();
+              if (data.results && data.results[0] && data.results[0].alternatives[0]) {
+                const text = data.results[0].alternatives[0].transcript;
+                if (resultEl) resultEl.textContent = text;
+                resolve(text.trim());
+                return;
+              }
+            }
+            resolve(null);
+          } catch { resolve(null); }
+        };
+      };
+
+      mediaRecorder.start();
+      isListening = true;
+      setTimeout(() => {
+        if (mediaRecorder && mediaRecorder.state === 'recording') {
+          mediaRecorder.stop();
+          stream.getTracks().forEach(t => t.stop());
+        }
+      }, 10000);
+    } catch { resolve(null); }
+  });
+}
+
+// ── Reverie RevUp STT ──
+function listenForSpeechReverie() {
+  return new Promise(async (resolve) => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaRecorder = new MediaRecorder(stream, { mimeType: 'audio/webm;codecs=opus' });
+      const chunks = [];
+      const resultEl = document.getElementById('voice-result');
+
+      mediaRecorder.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data); };
+
+      mediaRecorder.onstop = async () => {
+        const audioBlob = new Blob(chunks, { type: 'audio/webm' });
+        const formData = new FormData();
+        formData.append('file', audioBlob, 'audio.webm');
+        
+        // Reverie File API parameters
+        const lang = state.language === 'en' ? 'english' : (state.language === 'ta' ? 'tamil' : (state.language === 'te' ? 'telugu' : (state.language === 'ml' ? 'malayalam' : 'kannada')));
+        
+        try {
+          const response = await fetch('https://revapi.reverieinc.com/apiman-gateway/ReverieLanguageTechnologies/stt/1.0', {
+            method: 'POST',
+            headers: {
+              'REV-API-KEY': REVERIE_API_KEY,
+              'REV-APP-ID': REVERIE_APP_ID,
+              'cnt-type': 'audio/webm'
+            },
+            body: audioBlob
+          });
+
+          if (response.ok) {
+            const data = await response.json();
+            if (data.display_text) {
+              if (resultEl) resultEl.textContent = data.display_text;
+              resolve(data.display_text.trim());
+              return;
+            }
+          }
+          resolve(null);
+        } catch { resolve(null); }
+      };
+
+      mediaRecorder.start();
+      isListening = true;
+      setTimeout(() => {
+        if (mediaRecorder && mediaRecorder.state === 'recording') {
+          mediaRecorder.stop();
+          stream.getTracks().forEach(t => t.stop());
+        }
+      }, 5000);
+    } catch { resolve(null); }
+  });
+}
+
+// ── OpenAI Whisper STT ──
+async function listenForSpeechOpenAI() {
+  return new Promise(async (resolve) => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ 
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } 
+      });
+      startVolumeMeter(stream);
+      const mimeType = getSupportedMimeType();
+      mediaRecorder = new MediaRecorder(stream, { mimeType });
+      const chunks = [];
+      const resultEl = document.getElementById('voice-result');
+
+      const stopBtn = document.getElementById('voice-stop-btn');
+      if (stopBtn) stopBtn.style.display = 'block';
+
+      mediaRecorder.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data); };
+
+      mediaRecorder.onstop = async () => {
+        if (stopBtn) stopBtn.style.display = 'none';
+        const audioBlob = new Blob(chunks, { type: mimeType });
+        const formData = new FormData();
+        formData.append('file', audioBlob, 'audio.webm');
+        formData.append('model', 'whisper-1');
+        
+        // Use current app language as hint
+        const langCode = state.language === 'en' ? 'en' : state.language;
+        formData.append('language', langCode);
+
+        try {
+          const response = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+            method: 'POST',
+            headers: { 'Authorization': `Bearer ${OPENAI_API_KEY}` },
+            body: formData
+          });
+
+          if (response.ok) {
+            const data = await response.json();
+            if (data.text) {
+              if (resultEl) resultEl.textContent = data.text;
+              resolve(data.text.trim());
+              return;
+            }
+          } else {
+            const err = await response.json();
+            console.error('OpenAI Error:', err);
+          }
+          resolve(null);
+        } catch (e) { console.error(e); resolve(null); }
+      };
+
+      mediaRecorder.start();
+      isListening = true;
+      setTimeout(() => {
+        if (mediaRecorder && mediaRecorder.state === 'recording') {
+          mediaRecorder.stop();
+          stream.getTracks().forEach(t => t.stop());
+        }
+      }, 10000);
+    } catch { resolve(null); }
+  });
+}
+
+function listenForSpeech() {
+  const engine = state.config.voiceEngine || 'web';
+  
+  if (engine === 'openai' && OPENAI_API_KEY) {
+    return listenForSpeechOpenAI();
+  } else if (engine === 'sarvam' && SARVAM_API_KEY) {
+    return listenForSpeechSarvam();
+  } else if (engine === 'google' && GOOGLE_API_KEY) {
+    return listenForSpeechGoogle();
+  } else if (engine === 'reverie' && REVERIE_API_KEY) {
+    return listenForSpeechReverie();
+  } else {
+    return listenForSpeechWeb();
+  }
+}
+
+// Load and cache voices with retry
+if ('speechSynthesis' in window) {
+  window.speechSynthesis.onvoiceschanged = () => {
+    loadAndCacheVoices();
+  };
+  // Initial load (voices may not be ready immediately)
+  loadAndCacheVoices();
+  // Retry after short delay (some browsers load voices asynchronously)
+  setTimeout(loadAndCacheVoices, 500);
+  setTimeout(loadAndCacheVoices, 2000);
+}
+
+// ═══════════════════════════════════════════════════════════
+//  SETTINGS / CONFIGURATION PANEL
+// ═══════════════════════════════════════════════════════════
+
+const THEME_PRESETS = {
+  'divine-gold': {
+    primary: '#B8860B', primaryLight: '#DAA520', primaryDark: '#8B6914',
+    accent: '#FFD700', secondary: '#800020',
+    bg: '#FFFDF5', bgSecondary: '#FFF8F0',
+    text: '#3E2723', textLight: '#5D4037', textMuted: '#8D6E63',
+    border: 'rgba(184, 134, 11, 0.25)', borderLight: 'rgba(184, 134, 11, 0.12)',
+    shadow: 'rgba(139, 105, 20, 0.15)', shadowHeavy: 'rgba(139, 105, 20, 0.25)',
+    bgCard: 'rgba(255, 253, 245, 0.88)', primaryGlow: 'rgba(218, 165, 32, 0.3)',
+    accentSoft: 'rgba(255, 215, 0, 0.15)'
+  },
+  'royal-maroon': {
+    primary: '#800020', primaryLight: '#A0002A', primaryDark: '#5C0018',
+    accent: '#C41E3A', secondary: '#B8860B',
+    bg: '#FFF5F5', bgSecondary: '#FFF0F0',
+    text: '#2C1320', textLight: '#4A2040', textMuted: '#8B6080',
+    border: 'rgba(128, 0, 32, 0.25)', borderLight: 'rgba(128, 0, 32, 0.12)',
+    shadow: 'rgba(128, 0, 32, 0.15)', shadowHeavy: 'rgba(128, 0, 32, 0.25)',
+    bgCard: 'rgba(255, 245, 245, 0.88)', primaryGlow: 'rgba(196, 30, 58, 0.3)',
+    accentSoft: 'rgba(196, 30, 58, 0.1)'
+  },
+  'sacred-blue': {
+    primary: '#1565C0', primaryLight: '#42A5F5', primaryDark: '#0D47A1',
+    accent: '#64B5F6', secondary: '#0D47A1',
+    bg: '#F0F8FF', bgSecondary: '#E8F4FD',
+    text: '#1A237E', textLight: '#283593', textMuted: '#5C6BC0',
+    border: 'rgba(21, 101, 192, 0.25)', borderLight: 'rgba(21, 101, 192, 0.12)',
+    shadow: 'rgba(21, 101, 192, 0.15)', shadowHeavy: 'rgba(21, 101, 192, 0.25)',
+    bgCard: 'rgba(240, 248, 255, 0.88)', primaryGlow: 'rgba(66, 165, 245, 0.3)',
+    accentSoft: 'rgba(100, 181, 246, 0.12)'
+  },
+  'temple-green': {
+    primary: '#2E7D32', primaryLight: '#66BB6A', primaryDark: '#1B5E20',
+    accent: '#81C784', secondary: '#1B5E20',
+    bg: '#F0FFF0', bgSecondary: '#E8F5E9',
+    text: '#1B3A1B', textLight: '#2E5A2E', textMuted: '#6B8E6B',
+    border: 'rgba(46, 125, 50, 0.25)', borderLight: 'rgba(46, 125, 50, 0.12)',
+    shadow: 'rgba(46, 125, 50, 0.15)', shadowHeavy: 'rgba(46, 125, 50, 0.25)',
+    bgCard: 'rgba(240, 255, 240, 0.88)', primaryGlow: 'rgba(102, 187, 106, 0.3)',
+    accentSoft: 'rgba(129, 199, 132, 0.12)'
+  }
+};
+
+let currentTheme = 'divine-gold';
+
+// ── Toggle Settings Panel ──
+function toggleSettings() {
+  const panel = document.getElementById('settings-panel');
+  const overlay = document.getElementById('settings-overlay');
+  const toggle = document.getElementById('settings-toggle');
+
+  panel.classList.toggle('open');
+  overlay.classList.toggle('open');
+  toggle.classList.toggle('active');
+}
+
+// ── Apply Theme Preset ──
+function applyTheme(themeName) {
+  const theme = THEME_PRESETS[themeName];
+  if (!theme) return;
+
+  currentTheme = themeName;
+  const root = document.documentElement;
+
+  root.style.setProperty('--primary', theme.primary);
+  root.style.setProperty('--primary-light', theme.primaryLight);
+  root.style.setProperty('--primary-dark', theme.primaryDark);
+  root.style.setProperty('--primary-glow', theme.primaryGlow);
+  root.style.setProperty('--accent', theme.accent);
+  root.style.setProperty('--accent-soft', theme.accentSoft);
+  root.style.setProperty('--secondary', theme.secondary);
+  root.style.setProperty('--bg', theme.bg);
+  root.style.setProperty('--bg-secondary', theme.bgSecondary);
+  root.style.setProperty('--bg-card', theme.bgCard);
+  root.style.setProperty('--text', theme.text);
+  root.style.setProperty('--text-light', theme.textLight);
+  root.style.setProperty('--text-muted', theme.textMuted);
+  root.style.setProperty('--border', theme.border);
+  root.style.setProperty('--border-light', theme.borderLight);
+  root.style.setProperty('--shadow', theme.shadow);
+  root.style.setProperty('--shadow-heavy', theme.shadowHeavy);
+
+  document.body.style.background = theme.bg;
+
+  // Update color pickers
+  const bgPicker = document.getElementById('color-bg');
+  const primaryPicker = document.getElementById('color-primary');
+  const textPicker = document.getElementById('color-text');
+  if (bgPicker) bgPicker.value = theme.bg;
+  if (primaryPicker) primaryPicker.value = theme.primary;
+  if (textPicker) textPicker.value = theme.text;
+
+  // Highlight active preset button
+  document.querySelectorAll('.theme-preset-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.theme === themeName);
+  });
+
+  saveSettings();
+}
+
+// ── Background Image Upload ──
+async function handleBgImageUpload(event) {
+  const file = event.target.files[0];
+  if (!file) return;
+
+  showToast('⬆️ Processing image...');
+
+  // 1. Read file as data URL
+  const dataUrl = await new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = (e) => resolve(e.target.result);
+    reader.readAsDataURL(file);
+  });
+
+  // 2. Show immediate local preview
+  const preview = document.getElementById('bg-image-preview');
+  if (preview) {
+    preview.src = dataUrl;
+    preview.classList.add('visible');
+  }
+  const bgImage = document.querySelector('.bg-image');
+  if (bgImage) bgImage.style.backgroundImage = `url('${dataUrl}')`;
+
+  // 3. Compress image via canvas (keep under MongoDB 16MB limit)
+  const compressedUrl = await compressImage(dataUrl, 800, 0.7);
+
+  // 4. Save to localStorage as fast fallback
+  try {
+    localStorage.setItem('ayyappa_bg_image', compressedUrl);
+  } catch (e) {
+    console.warn('Image too large for localStorage');
+  }
+
+  // 5. Save compressed base64 to MongoDB via settings API
+  try {
+    const res = await fetch(SETTINGS_API_URL, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bgUrl: compressedUrl, fileName: file.name })
+    });
+    if (res.ok) {
+      showToast('✅ Background saved to MongoDB!');
+      console.log('✅ Background image saved to MongoDB');
+    } else {
+      const err = await res.json().catch(() => ({}));
+      showToast('⚠️ Cloud save failed: ' + (err.error || ''), 'error');
+    }
+  } catch (e) {
+    showToast('ℹ️ Saved locally (server offline)', 'warning');
+    console.warn('⚠️ Could not save bg image to cloud:', e.message);
+  }
+
+  saveSettings();
+}
+
+// ── Compress image to fit MongoDB document size limit ──
+function compressImage(dataUrl, maxSize = 800, quality = 0.7) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.createElement('canvas');
+      let w = img.width;
+      let h = img.height;
+
+      // Scale down if larger than maxSize
+      if (w > maxSize || h > maxSize) {
+        const ratio = Math.min(maxSize / w, maxSize / h);
+        w = Math.round(w * ratio);
+        h = Math.round(h * ratio);
+      }
+
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, w, h);
+
+      // Convert to compressed JPEG
+      resolve(canvas.toDataURL('image/jpeg', quality));
+    };
+    img.onerror = () => resolve(dataUrl); // fallback to original
+    img.src = dataUrl;
+  });
+}
+
+// ── Background Opacity ──
+function updateBgOpacity(value) {
+  const bgImage = document.querySelector('.bg-image');
+  const label = document.getElementById('bg-opacity-value');
+  if (bgImage) bgImage.style.opacity = value / 100;
+  if (label) label.textContent = value + '%';
+  saveSettings();
+}
+
+// ── Background Size ──
+function updateBgSize(value) {
+  const bgImage = document.querySelector('.bg-image');
+  const label = document.getElementById('bg-size-value');
+  if (bgImage) {
+    bgImage.style.backgroundSize = value + 'px';
+  }
+  if (label) label.textContent = value + 'px';
+  saveSettings();
+}
+
+// ── Color Updates ──
+function updateColor(type, value) {
+  const root = document.documentElement;
+
+  if (type === 'bg') {
+    root.style.setProperty('--bg', value);
+    document.body.style.background = value;
+    // Auto-derive secondary bg
+    root.style.setProperty('--bg-secondary', value);
+  } else if (type === 'primary') {
+    root.style.setProperty('--primary', value);
+    root.style.setProperty('--primary-light', lightenColor(value, 20));
+    root.style.setProperty('--primary-dark', darkenColor(value, 15));
+    root.style.setProperty('--accent', lightenColor(value, 35));
+  } else if (type === 'text') {
+    root.style.setProperty('--text', value);
+    root.style.setProperty('--text-light', lightenColor(value, 15));
+    root.style.setProperty('--text-muted', lightenColor(value, 35));
+  }
+
+  // Deselect theme presets
+  document.querySelectorAll('.theme-preset-btn').forEach(btn => btn.classList.remove('active'));
+  saveSettings();
+}
+
+// ── Card Opacity ──
+function updateCardOpacity(value) {
+  const root = document.documentElement;
+  const label = document.getElementById('card-opacity-value');
+  const alpha = value / 100;
+
+  // Get current bg color
+  const bgColor = getComputedStyle(root).getPropertyValue('--bg').trim() || '#FFFDF5';
+  const rgb = hexToRgb(bgColor);
+  if (rgb) {
+    root.style.setProperty('--bg-card', `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${alpha})`);
+  }
+  if (label) label.textContent = value + '%';
+  saveSettings();
+}
+
+// ── Foreground Overlay ──
+function updateOverlayColor(value) {
+  const overlay = document.getElementById('foreground-overlay');
+  const opacitySlider = document.getElementById('overlay-opacity-slider');
+  const opacity = opacitySlider ? opacitySlider.value / 100 : 0;
+
+  if (overlay) {
+    const rgb = hexToRgb(value);
+    if (rgb) {
+      overlay.style.background = `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${opacity})`;
+    }
+  }
+  saveSettings();
+}
+
+function updateOverlayOpacity(value) {
+  const overlay = document.getElementById('foreground-overlay');
+  const colorPicker = document.getElementById('color-overlay');
+  const label = document.getElementById('overlay-opacity-value');
+  const color = colorPicker ? colorPicker.value : '#FFFDF5';
+  const opacity = value / 100;
+
+  if (overlay) {
+    const rgb = hexToRgb(color);
+    if (rgb) {
+      overlay.style.background = `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${opacity})`;
+    }
+  }
+  if (label) label.textContent = value + '%';
+  saveSettings();
+}
+
+// ── Reset Settings ──
+function resetSettings() {
+  localStorage.removeItem('ayyappa_settings');
+  localStorage.removeItem('ayyappa_bg_image');
+  localStorage.removeItem('ayyappa_sarvam_api_key');
+
+  const root = document.documentElement;
+  root.removeAttribute('style');
+  document.body.removeAttribute('style');
+
+  const bgImage = document.querySelector('.bg-image');
+  if (bgImage) {
+    bgImage.style.backgroundImage = "url('ayyappa-bg.png')";
+    bgImage.style.opacity = '0.08';
+    bgImage.style.backgroundSize = '300px';
+  }
+
+  const preview = document.getElementById('bg-image-preview');
+  if (preview) { preview.src = ''; preview.classList.remove('visible'); }
+
+  SARVAM_API_KEY = '';
+  applyTheme('divine-gold');
+  showToast('Settings reset to default ✅');
+}
+
+// ── Save Config Actions ──
+function saveUpiConfig(field, value) {
+  state.config[field] = value.trim();
+  saveConfigToCloud();
+}
+
+function saveVoiceKey(type, value) {
+  if (type === 'sarvam') {
+    SARVAM_API_KEY = value.trim();
+    state.config.sarvamKey = SARVAM_API_KEY;
+    localStorage.setItem('ayyappa_sarvam_api_key', SARVAM_API_KEY);
+  } else if (type === 'google') {
+    GOOGLE_API_KEY = value.trim();
+    state.config.googleKey = GOOGLE_API_KEY;
+    localStorage.setItem('ayyappa_google_api_key', GOOGLE_API_KEY);
+  } else if (type === 'openai') {
+    OPENAI_API_KEY = value.trim();
+    state.config.openaiKey = OPENAI_API_KEY;
+    localStorage.setItem('ayyappa_openai_api_key', OPENAI_API_KEY);
+  } else if (type === 'reverie') {
+    REVERIE_API_KEY = value.trim();
+    state.config.reverieKey = REVERIE_API_KEY;
+    localStorage.setItem('ayyappa_reverie_api_key', REVERIE_API_KEY);
+  } else if (type === 'reverieAppId') {
+    REVERIE_APP_ID = value.trim();
+    state.config.reverieAppId = REVERIE_APP_ID;
+    localStorage.setItem('ayyappa_reverie_app_id', REVERIE_APP_ID);
+  }
+  saveConfigToCloud();
+  showToast('API Key Saved ✅');
+}
+
+function updateVoiceEngine(value) {
+  state.config.voiceEngine = value;
+  
+  // Show/Hide config UIs
+  document.querySelectorAll('.voice-engine-config').forEach(el => el.style.display = 'none');
+  const target = document.getElementById(value + '-config-ui');
+  if (target) target.style.display = 'block';
+
+  saveConfigToCloud();
+  showToast(`Voice Engine: ${value} ✅`);
+}
+
+// ── Service Management ──
+function showAddServiceForm() {
+  document.getElementById('edit-service-id').value = '';
+  document.getElementById('service-name-input').value = '';
+  document.getElementById('service-price-input').value = '';
+  document.getElementById('service-icon-input').value = '';
+  document.getElementById('service-details-input').value = '';
+  document.getElementById('service-form').style.display = 'block';
+}
+
+function hideServiceForm() {
+  document.getElementById('service-form').style.display = 'none';
+}
+
+function saveService() {
+  const idOrNew = document.getElementById('edit-service-id').value || 'svc_' + Date.now();
+  const name = document.getElementById('service-name-input').value.trim();
+  const price = Number(document.getElementById('service-price-input').value);
+  const icon = document.getElementById('service-icon-input').value.trim() || '🕉️';
+  const details = document.getElementById('service-details-input').value.trim();
+
+  if(!name || !price) {
+    showToast('Name and Price required', 'error');
+    return;
+  }
+
+  const existingIdx = state.config.services.findIndex(s => s.id === idOrNew);
+  const svc = { id: idOrNew, name, price, icon, details };
+
+  if(existingIdx >= 0) state.config.services[existingIdx] = svc;
+  else state.config.services.push(svc);
+
+  saveConfigToCloud();
+  renderSettingsOfferings();
+  hideServiceForm();
+  renderServiceScreen();
+}
+
+function deleteService(id) {
+  state.config.services = state.config.services.filter(s => s.id !== id);
+  saveConfigToCloud();
+  renderSettingsOfferings();
+  renderServiceScreen();
+}
+
+function editService(id) {
+  const svc = state.config.services.find(s => s.id === id);
+  if(!svc) return;
+  document.getElementById('edit-service-id').value = svc.id;
+  document.getElementById('service-name-input').value = svc.name;
+  document.getElementById('service-price-input').value = svc.price;
+  document.getElementById('service-icon-input').value = svc.icon;
+  document.getElementById('service-details-input').value = svc.details;
+  document.getElementById('service-form').style.display = 'block';
+}
+
+function renderSettingsOfferings() {
+  const list = document.getElementById('settings-offerings-list');
+  if(!list) return;
+
+  if (state.config.services.length === 0) {
+    list.innerHTML = '<div style="text-align:center; padding:20px; color:var(--text-muted);">No services configured.</div>';
+    return;
+  }
+
+  list.innerHTML = `
+    <div class="settings-table-container">
+      <table class="settings-table">
+        <thead>
+          <tr>
+            <th class="col-icon">Logo</th>
+            <th class="col-name">Service Name</th>
+            <th class="col-price">Price</th>
+            <th class="col-actions">Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${state.config.services.map(s => `
+            <tr>
+              <td class="col-icon">${s.icon}</td>
+              <td class="col-name">${s.name}</td>
+              <td class="col-price">₹${s.price}</td>
+              <td class="col-actions">
+                <button class="btn-icon edit" onclick="editService('${s.id}')" title="Edit">✏️</button>
+                <button class="btn-icon delete" onclick="deleteService('${s.id}')" title="Delete">🗑️</button>
+              </td>
+            </tr>
+          `).join('')}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+async function loadConfigAndServices() {
+  try {
+     const res = await fetch(SETTINGS_API_URL, { method: 'GET' });
+     if(res.ok) {
+       const data = await res.json();
+       state.config.upiId = data.upiId || state.config.upiId;
+       state.config.merchantName = data.merchantName || state.config.merchantName;
+       state.config.services = data.services || [];
+       state.config.voiceEngine = data.voiceEngine || 'web';
+       state.config.sarvamKey = data.sarvamKey || '';
+       state.config.googleKey = data.googleKey || '';
+       state.config.openaiKey = data.openaiKey || '';
+       state.config.reverieKey = data.reverieKey || '';
+       state.config.reverieAppId = data.reverieAppId || '';
+       
+       // Populate inputs in settings
+       const upiIn = document.getElementById('upi-id-input');
+       const merchIn = document.getElementById('merchant-name-input');
+       if(upiIn) upiIn.value = state.config.upiId;
+       if(merchIn) merchIn.value = state.config.merchantName;
+       
+       // Populate Voice settings
+       const engineSel = document.getElementById('voice-engine-select');
+       if (engineSel) {
+         engineSel.value = state.config.voiceEngine;
+         updateVoiceEngine(state.config.voiceEngine);
+       }
+       
+       const sarvamIn = document.getElementById('sarvam-api-key-input');
+       const googleIn = document.getElementById('google-api-key-input');
+       const openaiIn = document.getElementById('openai-api-key-input');
+       const reverieKeyIn = document.getElementById('reverie-api-key-input');
+       const reverieAppIn = document.getElementById('reverie-app-id-input');
+
+       if (sarvamIn) sarvamIn.value = state.config.sarvamKey;
+       if (googleIn) googleIn.value = state.config.googleKey;
+       if (openaiIn) openaiIn.value = state.config.openaiKey;
+       if (reverieKeyIn) reverieKeyIn.value = state.config.reverieKey;
+       if (reverieAppIn) reverieAppIn.value = state.config.reverieAppId;
+
+       SARVAM_API_KEY = state.config.sarvamKey || localStorage.getItem('ayyappa_sarvam_api_key') || '';
+       GOOGLE_API_KEY = state.config.googleKey || localStorage.getItem('ayyappa_google_api_key') || '';
+       OPENAI_API_KEY = state.config.openaiKey || localStorage.getItem('ayyappa_openai_api_key') || '';
+       REVERIE_API_KEY = state.config.reverieKey || localStorage.getItem('ayyappa_reverie_api_key') || '';
+       REVERIE_APP_ID = state.config.reverieAppId || localStorage.getItem('ayyappa_reverie_app_id') || '';
+       
+       renderSettingsOfferings();
+     }
+  } catch(e) { console.warn('Config load failed', e); }
+}
+
+async function saveConfigToCloud() {
+  try {
+    await fetch(SETTINGS_API_URL, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ 
+        upiId: state.config.upiId, 
+        merchantName: state.config.merchantName,
+        services: state.config.services,
+        voiceEngine: state.config.voiceEngine,
+        sarvamKey: state.config.sarvamKey,
+        googleKey: state.config.googleKey,
+        openaiKey: state.config.openaiKey,
+        reverieKey: state.config.reverieKey,
+        reverieAppId: state.config.reverieAppId
+      })
+    });
+    showToast('Configuration Updated ✅');
+  } catch(e) { console.error(e); }
+}
+
+// ── Settings API URL ──
+const SETTINGS_API_URL = '/api/settings/app-settings';
+
+// ── Debounce timer for API calls (avoids spam on slider drag) ──
+let _settingsSaveTimer = null;
+
+// ── Save / Load Settings ──
+function saveSettings() {
+  // Build full settings object
+  const settings = {
+    theme:          currentTheme,
+    bgOpacity:      Number(document.getElementById('bg-opacity-slider')?.value  || 8),
+    bgSize:         Number(document.getElementById('bg-size-slider')?.value     || 500),
+    cardOpacity:    Number(document.getElementById('card-opacity-slider')?.value|| 88),
+    overlayColor:   document.getElementById('color-overlay')?.value  || '#FFFDF5',
+    overlayOpacity: Number(document.getElementById('overlay-opacity-slider')?.value || 0),
+    colorBg:        document.getElementById('color-bg')?.value       || '#FFFDF5',
+    colorPrimary:   document.getElementById('color-primary')?.value  || '#B8860B',
+    colorText:      document.getElementById('color-text')?.value     || '#3E2723'
+  };
+
+  // 1. Save instantly to localStorage (offline / fast fallback)
+  try {
+    localStorage.setItem('ayyappa_settings', JSON.stringify(settings));
+  } catch (e) {
+    console.warn('localStorage save failed:', e);
+  }
+
+  // 2. Debounce cloud save (300 ms) so slider drags don't spam the API
+  clearTimeout(_settingsSaveTimer);
+  _settingsSaveTimer = setTimeout(() => saveSettingsToCloud(settings), 300);
+}
+
+async function saveSettingsToCloud(settings) {
+  try {
+    const res = await fetch(SETTINGS_API_URL, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(settings)
+    });
+    if (res.ok) {
+      console.log('✅ Settings saved to MongoDB');
+    } else {
+      const err = await res.json().catch(() => ({}));
+      console.warn('⚠️ Settings cloud save failed:', err.error || res.status);
+    }
+  } catch (e) {
+    // Network offline — localStorage already has the data, no action needed
+    console.warn('⚠️ Settings cloud save offline:', e.message);
+  }
+}
+
+// ── Apply a settings object to the UI ──
+function applySettingsObject(settings) {
+  if (!settings) return;
+
+  // Theme
+  if (settings.theme) applyTheme(settings.theme);
+
+  // Background opacity
+  if (settings.bgOpacity != null) {
+    const s = document.getElementById('bg-opacity-slider');
+    if (s) { s.value = settings.bgOpacity; updateBgOpacity(settings.bgOpacity); }
+  }
+  // Background size
+  if (settings.bgSize != null) {
+    const s = document.getElementById('bg-size-slider');
+    if (s) { s.value = settings.bgSize; updateBgSize(settings.bgSize); }
+  }
+  // Card opacity
+  if (settings.cardOpacity != null) {
+    const s = document.getElementById('card-opacity-slider');
+    if (s) { s.value = settings.cardOpacity; updateCardOpacity(settings.cardOpacity); }
+  }
+  // Overlay
+  if (settings.overlayOpacity != null) {
+    const s = document.getElementById('overlay-opacity-slider');
+    const c = document.getElementById('color-overlay');
+    if (s) s.value = settings.overlayOpacity;
+    if (c && settings.overlayColor) c.value = settings.overlayColor;
+    updateOverlayOpacity(settings.overlayOpacity);
+  }
+  // Custom colors (pickers)
+  const bgPicker  = document.getElementById('color-bg');
+  const priPicker = document.getElementById('color-primary');
+  const txtPicker = document.getElementById('color-text');
+  if (bgPicker  && settings.colorBg)      bgPicker.value  = settings.colorBg;
+  if (priPicker && settings.colorPrimary) priPicker.value = settings.colorPrimary;
+  if (txtPicker && settings.colorText)    txtPicker.value = settings.colorText;
+
+  // Background image URL from cloud
+  if (settings.bgUrl) {
+    const bgImage = document.querySelector('.bg-image');
+    if (bgImage) bgImage.style.backgroundImage = `url('${settings.bgUrl}')`;
+  }
+}
+
+function loadSettings() {
+  // ── Step 1: Apply localStorage immediately (instant, no flicker) ──
+  try {
+    const saved = localStorage.getItem('ayyappa_settings');
+    if (saved) applySettingsObject(JSON.parse(saved));
+  } catch (e) {
+    console.warn('localStorage settings parse error:', e);
+  }
+
+  // Load bg image from localStorage
+  const bgImageData = localStorage.getItem('ayyappa_bg_image');
+  if (bgImageData) {
+    const bgImage = document.querySelector('.bg-image');
+    const preview = document.getElementById('bg-image-preview');
+    if (bgImage) bgImage.style.backgroundImage = `url('${bgImageData}')`;
+    if (preview) { preview.src = bgImageData; preview.classList.add('visible'); }
+  }
+
+  // Load Sarvam AI API Key (stays local only — never sent to server)
+  const savedApiKey = localStorage.getItem('ayyappa_sarvam_api_key');
+  if (savedApiKey) {
+    SARVAM_API_KEY = savedApiKey;
+    const keyInput = document.getElementById('sarvam-api-key-input');
+    if (keyInput) keyInput.value = savedApiKey;
+  }
+
+  // ── Step 2: Fetch from MongoDB in background and sync ──
+  loadSettingsFromCloud();
+}
+
+async function loadSettingsFromCloud() {
+  try {
+    const res = await fetch(SETTINGS_API_URL, { method: 'GET' });
+    if (!res.ok) {
+      // 404 = no saved settings yet in DB, that's fine
+      if (res.status !== 404) console.warn('⚠️ Could not load cloud settings:', res.status);
+      return;
+    }
+    const settings = await res.json();
+
+    // Apply cloud settings (they are the source of truth)
+    applySettingsObject(settings);
+
+    // Also sync to localStorage so next load is instant
+    try {
+      localStorage.setItem('ayyappa_settings', JSON.stringify({
+        theme:          settings.theme,
+        bgOpacity:      settings.bgOpacity,
+        bgSize:         settings.bgSize,
+        cardOpacity:    settings.cardOpacity,
+        overlayColor:   settings.overlayColor,
+        overlayOpacity: settings.overlayOpacity,
+        colorBg:        settings.colorBg,
+        colorPrimary:   settings.colorPrimary,
+        colorText:      settings.colorText
+      }));
+    } catch (e) { /* ignore */ }
+
+    console.log('✅ Settings loaded from MongoDB');
+  } catch (e) {
+    // Network error — already using localStorage version, no action needed
+    console.warn('⚠️ Could not reach settings API (using local):', e.message);
+  }
+}
+
+// ── Color Utility Functions ──
+function hexToRgb(hex) {
+  hex = hex.replace('#', '');
+  if (hex.length === 3) hex = hex.split('').map(c => c + c).join('');
+  const r = parseInt(hex.substring(0, 2), 16);
+  const g = parseInt(hex.substring(2, 4), 16);
+  const b = parseInt(hex.substring(4, 6), 16);
+  return isNaN(r) ? null : { r, g, b };
+}
+
+function lightenColor(hex, percent) {
+  const rgb = hexToRgb(hex);
+  if (!rgb) return hex;
+  const r = Math.min(255, rgb.r + Math.round((255 - rgb.r) * percent / 100));
+  const g = Math.min(255, rgb.g + Math.round((255 - rgb.g) * percent / 100));
+  const b = Math.min(255, rgb.b + Math.round((255 - rgb.b) * percent / 100));
+  return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`;
+}
+
+function darkenColor(hex, percent) {
+  const rgb = hexToRgb(hex);
+  if (!rgb) return hex;
+  const r = Math.max(0, rgb.r - Math.round(rgb.r * percent / 100));
+  const g = Math.max(0, rgb.g - Math.round(rgb.g * percent / 100));
+  const b = Math.max(0, rgb.b - Math.round(rgb.b * percent / 100));
+  return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`;
+}
+
+// ── Load settings on page load ──
+document.addEventListener('DOMContentLoaded', () => {
+  setTimeout(loadSettings, 100);
+});
